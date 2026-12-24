@@ -31,8 +31,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -75,19 +79,123 @@ def _digitize(seqs: list[str], alphabet):
     ]
 
 
+def resolve_phmmer_bin() -> Path | None:
+    """Resolve an external phmmer binary, preferring ``jackhmmer-fast`` on PATH.
+
+    Returns ``None`` when neither ``$PHMMER_BIN`` nor ``jackhmmer-fast`` is set/found,
+    so callers keep using in-process ``pyhmmer`` rather than spawning stock ``phmmer``.
+    """
+    explicit = os.environ.get("PHMMER_BIN")
+    if explicit:
+        return Path(explicit)
+    found = shutil.which("jackhmmer-fast")
+    return Path(found) if found else None
+
+
+def parse_phmmer_tblout(
+    path: Path, max_hits: int = MAX_HITS
+) -> dict[int, list[tuple[int, float]]]:
+    """Parse HMMER3 ``--tblout`` output into ``{query_idx: [(target_idx, bits), ...]}``."""
+    grouped: dict[int, list[tuple[int, float]]] = {}
+    with open(path) as fh:
+        for line in fh:
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 6:
+                continue
+            target_idx = int(parts[0])
+            query_idx = int(parts[2])
+            bitscore = float(parts[5])
+            grouped.setdefault(query_idx, []).append((target_idx, bitscore))
+    hits: dict[int, list[tuple[int, float]]] = {}
+    for q, scored in grouped.items():
+        scored.sort(key=lambda x: -x[1])
+        hits[q] = scored[:max_hits]
+    return hits
+
+
+def _write_sanitized_fasta(seqs: list[str], path: Path) -> None:
+    """Write index-named FASTA with non-residue characters coerced to ``X``."""
+    with open(path, "w") as fh:
+        for i, s in enumerate(seqs):
+            clean = NON_RESIDUE.sub("X", s.upper()) or "X"
+            fh.write(f">{i}\n{clean}\n")
+
+
+def _phmmer_hits_cli(
+    queries: list[str],
+    targets: list[str],
+    phmmer_bin: Path,
+    *,
+    cpus: int,
+    E: float,
+    max_hits: int,
+) -> dict[int, list[tuple[int, float]]]:
+    """Run an external ``phmmer`` / ``jackhmmer-fast`` CLI and parse ``--tblout``."""
+    with tempfile.TemporaryDirectory(prefix="phmmer_cli_") as td:
+        tmp = Path(td)
+        q_fa = tmp / "query.fasta"
+        _write_sanitized_fasta(queries, q_fa)
+        if targets is queries:
+            t_fa = q_fa
+        else:
+            t_fa = tmp / "target.fasta"
+            _write_sanitized_fasta(targets, t_fa)
+        tblout = tmp / "hits.tbl"
+        prefix = (
+            [str(phmmer_bin), "phmmer"]
+            if phmmer_bin.name.startswith("jackhmmer-fast")
+            else [str(phmmer_bin)]
+        )
+        cmd = [
+            *prefix,
+            "--cpu", str(cpus),
+            "-E", str(E),
+            "--noali",
+            "--tblout", str(tblout),
+            "-o", os.devnull,
+            str(q_fa),
+            str(t_fa),
+        ]
+        logger.info("running: %s", " ".join(cmd))
+        subprocess.run(cmd, check=True)
+        return parse_phmmer_tblout(tblout, max_hits=max_hits)
+
+
 def phmmer_hits(
     queries: list[str],
     targets: list[str],
     cpus: int = 48,
     E: float = E_VALUE,
     max_hits: int = MAX_HITS,
+    engine: str = "auto",
 ) -> dict[int, list[tuple[int, float]]]:
     """{query_idx: [(target_idx, bitscore), ...]}, bitscore descending.
 
     Same structure `mmseqs_baseline.read_hits` returns, so it feeds the same
     scorer. Queries phmmer reports nothing for are simply absent from the dict;
     the scorer counts them as failures.
+
+    ``engine`` selects the backend: ``"auto"`` uses ``$PHMMER_BIN`` or
+    ``jackhmmer-fast`` on ``PATH`` when available and falls back to ``pyhmmer``;
+    ``"fastbio"`` requires an external binary; ``"pyhmmer"`` always uses
+    in-process ``pyhmmer``.
     """
+    if engine not in ("auto", "fastbio", "pyhmmer"):
+        raise ValueError(f"unsupported engine {engine!r}; expected auto, fastbio, or pyhmmer")
+    if engine in ("auto", "fastbio"):
+        phmmer_bin = resolve_phmmer_bin()
+        if phmmer_bin is not None:
+            return _phmmer_hits_cli(
+                queries, targets, phmmer_bin, cpus=cpus, E=E, max_hits=max_hits
+            )
+        if engine == "fastbio":
+            raise FileNotFoundError(
+                "jackhmmer-fast not found on PATH and $PHMMER_BIN is not set. "
+                "Install jackhmmer-fast (github.com/jsaldk/fastbio) or use --engine pyhmmer."
+            )
+
     import pyhmmer
     from pyhmmer.easel import Alphabet, DigitalSequenceBlock
 
@@ -110,14 +218,19 @@ def phmmer_hits(
     return hits
 
 
-def phmmer_ranking(seqs: list[str], cpus: int = 32, E: float = E_VALUE) -> np.ndarray:
+def phmmer_ranking(
+    seqs: list[str],
+    cpus: int = 32,
+    E: float = E_VALUE,
+    engine: str = "auto",
+) -> np.ndarray:
     """All-vs-all phmmer as a full gallery ordering, self removed.
 
     Only used by the bootstrap-CI report, which wants a dense ranking matrix.
     Queries with no hit keep an arbitrary tail, so their positives land beyond
     any K that is scored -- the "no hit is a failure" convention.
     """
-    hits = phmmer_hits(seqs, seqs, cpus=cpus, E=E, max_hits=len(seqs))
+    hits = phmmer_hits(seqs, seqs, cpus=cpus, E=E, max_hits=len(seqs), engine=engine)
     n = len(seqs)
     ranking = np.zeros((n, n - 1), dtype=int)
     n_no_hit = 0
@@ -147,7 +260,7 @@ def run_task(args) -> int:
     # retrieval, which is all-vs-all over the single gallery.
     targets = test_seqs if cfg.problem_type == "retrieval" else train_seqs
     t0 = time.time()
-    hits = phmmer_hits(test_seqs, targets, cpus=args.cpus)
+    hits = phmmer_hits(test_seqs, targets, cpus=args.cpus, engine=args.engine)
     elapsed = time.time() - t0
     logger.info("%d/%d queries got >=1 hit in %.1fs", len(hits), len(test_seqs), elapsed)
 
@@ -186,7 +299,7 @@ def scope40_ci_report(args) -> int:
     labels = np.asarray(labels)
     print(f"{len(seqs)} SCOPe-40 sequences; phmmer all-vs-all ...", flush=True)
 
-    ranking = phmmer_ranking(seqs, cpus=args.cpus)
+    ranking = phmmer_ranking(seqs, cpus=args.cpus, engine=args.engine)
     m = per_query_metrics(ranking, labels)
     el = m["eligible"]
 
@@ -220,6 +333,13 @@ def main() -> int:
                     help="Any key from benchmark_tasks.TASKS. Omit for the "
                          "SCOPe-40 bootstrap-CI report.")
     ap.add_argument("--cpus", type=int, default=48)
+    ap.add_argument(
+        "--engine",
+        choices=("auto", "fastbio", "pyhmmer"),
+        default="auto",
+        help="Search backend: auto prefers $PHMMER_BIN or jackhmmer-fast on PATH, "
+             "falling back to pyhmmer.",
+    )
     ap.add_argument("--max_samples", type=int, default=None,
                     help="Subsample cap passed to prepare_data (default: no cap). "
                          "Recorded in the output row.")

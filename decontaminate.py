@@ -229,8 +229,9 @@ def main(argv=None) -> int:
         parser.error("--corpus and --tasks are required (or pass --selfcheck)")
     if not shutil.which(str(MMSEQS)) and not Path(MMSEQS).exists():
         parser.error(
-            f"mmseqs not found (looked at {MMSEQS}). conda install -c bioconda "
-            "mmseqs2, or set $MMSEQS_BIN."
+            f"mmseqs not found (looked at {MMSEQS}). Install mmseqs-fast "
+            "(github.com/jsaldk/fastbio) or stock mmseqs2 (conda install -c "
+            "bioconda mmseqs2), or set $MMSEQS_BIN."
         )
 
     args.workdir.mkdir(parents=True, exist_ok=True)
