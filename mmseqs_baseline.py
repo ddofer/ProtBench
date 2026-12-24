@@ -38,9 +38,20 @@ import numpy as np
 
 logger = logging.getLogger("mmseqs_baseline")
 
-# $MMSEQS_BIN wins, else whatever is on PATH. mmseqs is a system tool, not
-# something this repo ships -- see the README for install options.
-MMSEQS = Path(os.environ.get("MMSEQS_BIN") or shutil.which("mmseqs") or "mmseqs")
+def resolve_mmseqs_bin() -> Path:
+    """Resolve the MMseqs2 binary, preferring fastbio's ``mmseqs-fast`` on PATH."""
+    explicit = os.environ.get("MMSEQS_BIN")
+    if explicit:
+        return Path(explicit)
+    for name in ("mmseqs-fast", "mmseqs"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    return Path("mmseqs")
+
+
+# $MMSEQS_BIN wins, then mmseqs-fast (jsaldk/fastbio), then stock mmseqs.
+MMSEQS = resolve_mmseqs_bin()
 # Sensitive search: this is a homology-detection baseline, so recall matters far
 # more than runtime. Both task sets are small (~10-15k sequences).
 SEARCH_FLAGS = [
@@ -323,9 +334,9 @@ def main() -> int:
 
     if not MMSEQS.exists():
         logger.error(
-            "mmseqs binary not found (looked at %s). Install it (conda install -c "
-            "bioconda mmseqs2, or the static build from github.com/soedinglab/"
-            "MMseqs2/releases) and put it on PATH, or point $MMSEQS_BIN at it.",
+            "mmseqs binary not found (looked at %s). Install mmseqs-fast "
+            "(github.com/jsaldk/fastbio) or stock mmseqs2 (conda install -c "
+            "bioconda mmseqs2) and put it on PATH, or point $MMSEQS_BIN at it.",
             MMSEQS,
         )
         return 1
