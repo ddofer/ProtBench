@@ -112,6 +112,11 @@ def _boot_ci(metric_fn, y_true, y_pred, n_boot: int, seed: int) -> Dict[str, flo
 
 
 DEFAULT_EMBED_MAX_LENGTH = 1024
+# Pad each embedding batch to its own longest sequence, not to max_len. Mean pooling
+# masks padding, so this only removes wasted compute: measured on two ESM-C 600M
+# checkpoints, 3.2x faster with max relative error 1.5e-7 and min cosine 0.9999996
+# against "max_length". Only the legacy ESM++ embed_dataset signature takes it.
+DEFAULT_EMBED_PADDING = "longest"
 DEFAULT_BLAS_THREAD_LIMIT = 1
 # KNN keeps n_jobs=1 (threading backend; higher values can hit OpenBLAS thread limits)
 DEFAULT_KNN_N_JOBS = 1
@@ -2004,6 +2009,7 @@ def embed_sequences(
     l2_normalize_embeddings: bool = False,
     probe_embed_mode: str = "trunk",
     proteva_flash_off_mode: str = "dense",
+    embed_padding: str = DEFAULT_EMBED_PADDING,
 ) -> np.ndarray:
     """Generate embeddings for sequences (single or pairs).
 
@@ -2191,6 +2197,8 @@ def embed_sequences(
             )
             if embed_tokenizer is not None:
                 kwargs["tokenizer"] = embed_tokenizer
+            if "padding" in _params:
+                kwargs["padding"] = embed_padding
             with torch.inference_mode():
                 emb_dict = model.embed_dataset(**kwargs)
             if not emb_dict:
